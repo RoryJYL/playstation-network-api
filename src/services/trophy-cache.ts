@@ -6,10 +6,10 @@
  * - "platinum_games_index" -> Index of all platinum games
  */
 
-import type { TrophyTitle } from "psn-api";
+import type { TitleThinTrophy, TrophyTitle, UserThinTrophy } from "psn-api";
 
 export interface TrophyDetails {
-  trophies: unknown; // Full response from getUserTrophiesEarnedForTitle
+  trophies: (TitleThinTrophy & UserThinTrophy)[]; // Full response from getUserTrophiesEarnedForTitle
   gameInfo: {
     title: string;
     iconUrl: string;

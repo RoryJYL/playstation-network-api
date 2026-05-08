@@ -231,7 +231,7 @@ export async function fetchPSNProfile(
           ...game,
           trophyDetails: details
             ? {
-                trophies: details.trophies,
+                trophies: details.trophies.filter((trophy) => trophy.earned),
                 updatedAt: details.updatedAt,
               }
             : undefined,

@@ -27,7 +27,7 @@ export const PSNProfile = z.object({
       npCommunicationId: z.string(),
       trophyDetails: z
         .object({
-          trophies: z.unknown(), // Full trophy list from getUserTrophiesEarnedForTitle
+          trophies: z.array(z.unknown()),
           gameInfo: z.object({
             title: z.string(),
             iconUrl: z.string(),
