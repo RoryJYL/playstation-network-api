@@ -82,9 +82,13 @@ async function getValidAccessToken(
 }
 
 /**
- * Update trophy details for new platinum games (incremental update)
+ * Refresh trophy details for games whose cached data is stale (incremental update)
+ *
+ * A game is stale when it's new to the index, or when PSN's
+ * lastUpdatedDateTime differs from the cached earnedDate — e.g. DLC
+ * trophies earned after the platinum made the cached details outdated.
  */
-async function updateNewPlatinumGamesTrophies(
+async function refreshStalePlatinumGamesTrophies(
   kv: KVNamespace,
   accessToken: string,
   currentGames: PlatinumGameIndexEntry[],
@@ -96,19 +100,25 @@ async function updateNewPlatinumGamesTrophies(
 ): Promise<void> {
   const headerOverrides = getHeaderOverrides();
   const index = await getPlatinumGamesIndex(kv);
-  const existingIds = new Set(index.games.map((g) => g.npCommunicationId));
-  const newGames = currentGames.filter(
-    (game) => !existingIds.has(game.npCommunicationId),
-  );
+  const staleGames = currentGames.filter((game) => {
+    const cached = index.games.find(
+      (g) => g.npCommunicationId === game.npCommunicationId,
+    );
+    return (
+      !cached ||
+      new Date(cached.earnedDate).getTime() !==
+        new Date(game.earnedDate).getTime()
+    );
+  });
 
-  if (newGames.length === 0) {
-    return; // No new games, skip
+  if (staleGames.length === 0) {
+    return; // Cache is up to date, skip
   }
 
-  console.log(`发现 ${newGames.length} 个新白金游戏，开始获取详情...`);
+  console.log(`发现 ${staleGames.length} 个游戏需要更新奖杯详情...`);
   const failedGames: string[] = [];
 
-  for (const game of newGames) {
+  for (const game of staleGames) {
     try {
       console.log(`正在获取 ${game.title} 的奖杯详情...`);
 
@@ -157,7 +167,7 @@ async function updateNewPlatinumGamesTrophies(
       await saveTrophyDetails(kv, game.npCommunicationId, details);
 
       // Rate limiting: 300ms delay between requests
-      if (newGames.indexOf(game) < newGames.length - 1) {
+      if (staleGames.indexOf(game) < staleGames.length - 1) {
         await sleep(300);
       }
     } catch (error) {
@@ -166,7 +176,9 @@ async function updateNewPlatinumGamesTrophies(
     }
   }
 
-  // Update index with all current games (excluding failed ones)
+  // Update index with all current games (excluding failed ones).
+  // Failed games are dropped from the index so they get retried on the
+  // next run — keeping their stale entry would hide the change forever.
   const successGames = currentGames.filter(
     (game) => !failedGames.includes(game.npCommunicationId),
   );
@@ -216,7 +228,7 @@ export async function fetchPSNProfile(
       }),
     );
 
-    await updateNewPlatinumGamesTrophies(
+    await refreshStalePlatinumGamesTrophies(
       kv,
       accessToken,
       currentGames,
