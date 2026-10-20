@@ -48,10 +48,7 @@ export class TrophyDetailsGet extends OpenAPIRoute {
     const npCommunicationId = c.req.param("npCommunicationId");
 
     if (!npCommunicationId) {
-      return c.json(
-        { error: "npCommunicationId parameter is required" },
-        400,
-      );
+      return c.json({ error: "npCommunicationId parameter is required" }, 400);
     }
 
     const details = await getTrophyDetails(c.env.PSN_CACHE, npCommunicationId);
