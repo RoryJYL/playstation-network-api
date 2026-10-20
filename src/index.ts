@@ -1,6 +1,7 @@
 import { fromHono } from "chanfana";
 import { Hono } from "hono";
 import { cors } from "hono/cors";
+import { PSNPresenceGet } from "./endpoints/presence";
 import { PSNProfileGet } from "./endpoints/psn-profile";
 import { TrophyDetailsGet } from "./endpoints/trophy-details";
 import { setCachedProfile } from "./services/cache";
@@ -24,14 +25,24 @@ app.use(
         .map((d) => d.trim())
         .filter((d) => d.length > 0);
 
-      if (allowedDomains.length === 0) {
+      if (allowedDomains.length === 0 || !origin) {
         return "";
       }
 
-      const isAllowed = allowedDomains.some((domain) =>
-        origin.includes(domain),
-      );
+      // 按 host 匹配。以前用 origin.includes(domain)，`https://rorytech.com.evil.io`
+      // 也能过——白名单变成了子串搜索。
+      // 保留子域能力（`rorytech.com` 匹配 `blog.rorytech.com`），但要求在点号边界上，
+      // 否则又变回子串搜索。
+      let host: string;
+      try {
+        host = new URL(origin).host;
+      } catch {
+        return "";
+      }
 
+      const isAllowed = allowedDomains.some(
+        (domain) => host === domain || host.endsWith(`.${domain}`),
+      );
       return isAllowed ? origin : "";
     },
     allowMethods: ["GET", "OPTIONS"],
@@ -45,6 +56,7 @@ const openapi = fromHono(app, {
 });
 
 openapi.get("/api/profile-summary", PSNProfileGet);
+openapi.get("/api/presence", PSNPresenceGet);
 openapi.get("/api/trophy-details/:npCommunicationId", TrophyDetailsGet);
 
 export default {

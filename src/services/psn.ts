@@ -1,4 +1,5 @@
 import {
+  type AuthTokensResponse,
   exchangeAccessCodeForAuthTokens,
   exchangeNpssoForAccessCode,
   exchangeRefreshTokenForAuthTokens,
@@ -23,9 +24,13 @@ import {
 interface AuthTokens {
   accessToken: string;
   refreshToken: string;
+  /** access token 过期时间戳（ms）。老数据没这个字段，一律当已过期 */
+  expiresAt: number;
 }
 
 const TOKEN_STORAGE_KEY = "psn_auth_tokens";
+/** 提前 1 分钟视为过期，避免拿到一个刚好过期的令牌 */
+const TOKEN_EXPIRY_MARGIN_MS = 60 * 1000;
 
 async function getStoredTokens(kv: KVNamespace): Promise<AuthTokens | null> {
   const stored = await kv.get(TOKEN_STORAGE_KEY, "json");
@@ -36,32 +41,40 @@ async function saveTokens(kv: KVNamespace, tokens: AuthTokens): Promise<void> {
   await kv.put(TOKEN_STORAGE_KEY, JSON.stringify(tokens));
 }
 
-async function getAuthTokensFromNpsso(npsso: string): Promise<AuthTokens> {
-  const authCode = await exchangeNpssoForAccessCode(npsso);
-  const tokens = await exchangeAccessCodeForAuthTokens(authCode);
-
+function toAuthTokens(tokens: AuthTokensResponse): AuthTokens {
   return {
     accessToken: tokens.accessToken,
     refreshToken: tokens.refreshToken,
+    expiresAt: Date.now() + tokens.expiresIn * 1000,
   };
 }
 
-async function getValidAccessToken(
+async function getAuthTokensFromNpsso(npsso: string): Promise<AuthTokens> {
+  const authCode = await exchangeNpssoForAccessCode(npsso);
+  return toAuthTokens(await exchangeAccessCodeForAuthTokens(authCode));
+}
+
+export async function getValidAccessToken(
   kv: KVNamespace,
   npsso: string,
 ): Promise<string> {
   const stored = await getStoredTokens(kv);
 
+  // access token 有效期约 1 小时。以前每次调用都先打一遍 refresh 端点，profile
+  // 12 小时刷一次时无所谓，presence 5 分钟一次就变成一天几百次——没必要。
+  if (
+    stored?.accessToken &&
+    stored.expiresAt - TOKEN_EXPIRY_MARGIN_MS > Date.now()
+  ) {
+    return stored.accessToken;
+  }
+
   // Try refresh token first
   if (stored?.refreshToken) {
     try {
-      const newTokens = await exchangeRefreshTokenForAuthTokens(
-        stored.refreshToken,
+      const tokens = toAuthTokens(
+        await exchangeRefreshTokenForAuthTokens(stored.refreshToken),
       );
-      const tokens: AuthTokens = {
-        accessToken: newTokens.accessToken,
-        refreshToken: newTokens.refreshToken,
-      };
       await saveTokens(kv, tokens);
       return tokens.accessToken;
     } catch (error) {
@@ -202,6 +215,7 @@ export async function fetchPSNProfile(
         getUserTrophyProfileSummary({ accessToken }, "me", { headerOverrides }),
         getUserTitles({ accessToken }, "me", {
           limit: 800,
+          headerOverrides,
         }),
       ]);
 

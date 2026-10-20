@@ -101,6 +101,49 @@ ALLOWED_DOMAINS=yourblog.com,www.yourblog.com,localhost:3000
 
 ## API Endpoints
 
+### GET /api/presence
+
+在线状态 + 最近玩的游戏。KV 快照缓存：在线状态 5 分钟、最近玩的游戏 30 分钟；
+任何一次失败（含拿不到访问令牌）都进入 5 分钟冷却期，保证访客量不会把 PSN
+打到 429。
+
+在线状态超过 15 分钟没刷新成功就整体返回 `null`：「正在玩」是此刻的事，
+一直挂着过期的状态比不显示更糟。
+
+**Response:**
+
+```json
+{
+  "onlineStatus": "online",
+  "availability": "availableToPlay",
+  "platform": "PS5",
+  "lastOnlineDate": "2024-01-01T00:00:00.000Z",
+  "game": {
+    "title": "Game Title",
+    "imageUrl": "https://...",
+    "platform": "PS5",
+    "titleId": "PPSA10409_00"
+  },
+  "recentGame": {
+    "title": "Game Title",
+    "imageUrl": "https://...",
+    "platform": "PS5",
+    "lastPlayedDateTime": "2024-01-01T00:00:00.000Z",
+    "playDuration": "PT172H21M41S",
+    "titleIds": ["PPSA10409_00"]
+  },
+  "fetchedAt": "2024-01-01T00:00:00.000Z"
+}
+```
+
+`game` 为 `null` 表示没在玩游戏，`recentGame` 为 `null` 表示拿不到 gamelist，
+在线状态本身拿不到（或已经过期）时整个响应为 `null`。
+
+前端只在 `onlineStatus === "online"` 且 `game` 非空时展示卡片；`recentGame` 的作用
+是给在线状态补两样 presence 给不了的东西：`SIXTEEN_BY_NINE_BANNER`（3840×2160）
+原图和 `playDuration`。两者靠 `recentGame.titleIds` 与 `game.titleId` 关联（同一套
+ID 体系）。游戏名一律用 presence 的本地化名——gamelist 接口不吃 locale 参数。
+
 ### GET /api/profile-summary
 
 Fetch PSN profile with trophy statistics and platinum games list.
