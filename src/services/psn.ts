@@ -12,6 +12,7 @@ import {
 import type { PSNProfileData } from "../types";
 import { getHeaderOverrides } from "../utils/header-overrides";
 import { sleep } from "../utils/rate-limiter";
+import { libraryByTrophySet } from "./game-library";
 import {
   getPlatinumGamesIndex,
   getTrophyDetails,
@@ -105,18 +106,13 @@ async function refreshStalePlatinumGamesTrophies(
   kv: KVNamespace,
   accessToken: string,
   currentGames: PlatinumGameIndexEntry[],
-  platinumGames: Array<{
-    npCommunicationId: string;
-    iconUrl: string;
-    title: string;
-  }>,
-): Promise<void> {
+): Promise<Map<string, TrophyDetails>> {
+  const fresh = new Map<string, TrophyDetails>();
   const headerOverrides = getHeaderOverrides();
   const index = await getPlatinumGamesIndex(kv);
+  const previous = new Map(index.games.map((g) => [g.npCommunicationId, g]));
   const staleGames = currentGames.filter((game) => {
-    const cached = index.games.find(
-      (g) => g.npCommunicationId === game.npCommunicationId,
-    );
+    const cached = previous.get(game.npCommunicationId);
     return (
       !cached ||
       new Date(cached.earnedDate).getTime() !==
@@ -125,7 +121,14 @@ async function refreshStalePlatinumGamesTrophies(
   });
 
   if (staleGames.length === 0) {
-    return; // Cache is up to date, skip
+    // 游戏库可以单独改名、换图，不需要重新抓奖杯。
+    const changed = currentGames.some((game) => {
+      const old = previous.get(game.npCommunicationId);
+      return old?.title !== game.title || old?.iconUrl !== game.iconUrl;
+    });
+    if (changed || index.games.length !== currentGames.length)
+      await updatePlatinumGamesIndex(kv, currentGames);
+    return fresh;
   }
 
   console.log(`发现 ${staleGames.length} 个游戏需要更新奖杯详情...`);
@@ -168,16 +171,14 @@ async function refreshStalePlatinumGamesTrophies(
         trophies: completeTrophies,
         gameInfo: {
           title: game.title,
-          iconUrl:
-            platinumGames.find(
-              (g) => g.npCommunicationId === game.npCommunicationId,
-            )?.iconUrl || "",
+          iconUrl: game.iconUrl || "",
           earnedDate: game.earnedDate,
         },
         updatedAt: new Date().toISOString(),
       };
 
       await saveTrophyDetails(kv, game.npCommunicationId, details);
+      fresh.set(game.npCommunicationId, details);
 
       // Rate limiting: 300ms delay between requests
       if (staleGames.indexOf(game) < staleGames.length - 1) {
@@ -199,6 +200,7 @@ async function refreshStalePlatinumGamesTrophies(
   console.log(
     `索引已更新，共 ${successGames.length} 个白金游戏，失败 ${failedGames.length} 个`,
   );
+  return fresh;
 }
 
 export async function fetchPSNProfile(
@@ -219,40 +221,52 @@ export async function fetchPSNProfile(
         }),
       ]);
 
-    const platinumGames = titlesResponse.trophyTitles
-      .filter((title) => title.earnedTrophies.platinum > 0 && !title.hiddenFlag)
-      .map((title) => ({
-        title: title.trophyTitleName,
-        iconUrl: title.trophyTitleIconUrl,
+    const platinums = titlesResponse.trophyTitles.filter(
+      (title) => title.earnedTrophies.platinum > 0 && !title.hiddenFlag,
+    );
+    const library = platinums.length
+      ? await libraryByTrophySet(kv, accessToken).catch(() => {
+          console.warn("PSN library unavailable, using trophy metadata");
+          return null;
+        })
+      : null;
+    const platinumGames = platinums.map((title) => {
+      const game = library?.get(title.npCommunicationId);
+      return {
+        title: game?.name?.trim() || title.trophyTitleName,
+        iconUrl: game?.image?.url?.trim() || title.trophyTitleIconUrl,
         earnedDate: title.lastUpdatedDateTime,
         earnedTrophies: title.earnedTrophies,
         platform: title.trophyTitlePlatform,
         progress: title.progress,
         npCommunicationId: title.npCommunicationId,
         npServiceName: title.npServiceName,
-      }));
+      };
+    });
 
     // Incremental update: detect and fetch new platinum games' trophy details
     const currentGames: PlatinumGameIndexEntry[] = platinumGames.map(
       (game) => ({
         npCommunicationId: game.npCommunicationId,
         title: game.title,
+        iconUrl: game.iconUrl,
         earnedDate: game.earnedDate,
         npServiceName: game.npServiceName,
       }),
     );
 
-    await refreshStalePlatinumGamesTrophies(
+    const fresh = await refreshStalePlatinumGamesTrophies(
       kv,
       accessToken,
       currentGames,
-      platinumGames,
     );
 
-    // Fetch trophy details from KV for all platinum games
+    // KV may still return the old value immediately after a successful write.
     const platinumGamesWithDetails = await Promise.all(
       platinumGames.map(async (game) => {
-        const details = await getTrophyDetails(kv, game.npCommunicationId);
+        const details =
+          fresh.get(game.npCommunicationId) ??
+          (await getTrophyDetails(kv, game.npCommunicationId));
         return {
           ...game,
           trophyDetails: details

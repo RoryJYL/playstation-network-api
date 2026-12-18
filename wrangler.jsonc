@@ -11,11 +11,15 @@
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "playstation-network-api",
   "main": "src/index.ts",
+  // Old versions have public docs and can force-refresh production KV.
+  "preview_urls": false,
   "compatibility_date": "2026-01-03",
   "observability": {
     "enabled": true
   },
   "vars": {
+    // Audience tag of the Access application protecting /admin.
+    "ADMIN_ACCESS_AUD": "a76d2db744681b44c81d72781b6cde15f31accc268a0ca1a03d515d3dabaedba",
     "CACHE_TTL_SECONDS": "43200",
     "ALLOWED_DOMAINS": "rorytech.com"
   },

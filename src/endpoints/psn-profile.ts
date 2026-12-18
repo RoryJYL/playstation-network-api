@@ -1,71 +1,54 @@
-import { OpenAPIRoute, Str } from "chanfana";
-import type { Context } from "hono";
-import { z } from "zod";
-import { getCachedProfile, setCachedProfile } from "../services/cache";
-import { sendNpssoExpiryAlert } from "../services/email";
-import { fetchPSNProfile } from "../services/psn";
-import { PSNProfile } from "../types";
+import { OpenAPIRoute } from "chanfana";
+import { getCachedProfile } from "../services/cache";
+import { refreshPSNProfile } from "../services/profile";
+import { type AppContext, PSNProfile, type PSNProfileData } from "../types";
+
+const responses = {
+  "200": {
+    description: "PSN profile data",
+    content: { "application/json": { schema: PSNProfile } },
+  },
+  "502": { description: "PSN profile unavailable" },
+};
 
 export class PSNProfileGet extends OpenAPIRoute {
   schema = {
     tags: ["PSN"],
     summary: "Get PSN profile with trophy statistics",
-    request: {
-      query: z.object({
-        refresh: Str({
-          description: "Set to 'true' to force cache refresh",
-          required: false,
-        }),
-      }),
-    },
-    responses: {
-      "200": {
-        description: "PSN profile data",
-        content: {
-          "application/json": {
-            schema: PSNProfile,
-          },
-        },
-      },
-    },
+    responses,
   };
 
-  async handle(c: Context<{ Bindings: Env }>) {
-    const npsso = c.env.PSN_NPSSO;
-    if (!npsso) {
-      return c.json({ error: "PSN_NPSSO not configured" }, 500);
-    }
-
-    const forceRefresh = c.req.query("refresh") === "true";
-    const cacheTtl = Number(c.env.CACHE_TTL_SECONDS) || 86400;
+  async handle(c: AppContext) {
     const cached = await getCachedProfile(c.env.PSN_CACHE);
-
-    if (!forceRefresh && cached) {
-      const now = Date.now();
-      const age = (now - cached.timestamp) / 1000;
-      const isExpired = age > cacheTtl;
-
-      if (isExpired) {
-        return c.json(cached.data);
-      }
-    }
-
-    try {
-      const profile = await fetchPSNProfile(c.env.PSN_CACHE, npsso);
-      await setCachedProfile(c.env.PSN_CACHE, profile);
-      return c.json(profile);
-    } catch (error) {
-      console.error("Failed to fetch PSN profile", error);
-      // Send alert email if configured
-      if (c.env.RESEND_API_KEY && c.env.ALERT_EMAIL) {
-        try {
-          await sendNpssoExpiryAlert(c.env.RESEND_API_KEY, c.env.ALERT_EMAIL);
-        } catch {
-          console.error("Failed to send alert email");
-        }
-      }
-      // Return cached data if available
+    const ttl = Number(c.env.CACHE_TTL_SECONDS) || 86400;
+    if (cached && Date.now() - cached.timestamp <= ttl * 1000) {
       return c.json(cached.data);
     }
+    return refresh(c, cached?.data);
+  }
+}
+
+export class PSNProfileRefresh extends OpenAPIRoute {
+  schema = {
+    tags: ["Admin"],
+    summary: "Refresh the cached PSN profile",
+    responses,
+  };
+
+  handle(c: AppContext) {
+    return refresh(c);
+  }
+}
+
+async function refresh(c: AppContext, fallback?: PSNProfileData) {
+  if (!c.env.PSN_NPSSO) {
+    return c.json({ error: "PSN_NPSSO not configured" }, 500);
+  }
+  try {
+    return c.json(await refreshPSNProfile(c.env));
+  } catch (error) {
+    console.error("Failed to fetch PSN profile", error);
+    if (fallback) return c.json(fallback);
+    return c.json({ error: "Failed to fetch PSN profile" }, 502);
   }
 }

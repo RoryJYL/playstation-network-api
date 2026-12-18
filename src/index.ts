@@ -2,17 +2,15 @@ import { fromHono } from "chanfana";
 import { Hono } from "hono";
 import { cors } from "hono/cors";
 import { PSNPresenceGet } from "./endpoints/presence";
-import { PSNProfileGet } from "./endpoints/psn-profile";
+import { PSNProfileGet, PSNProfileRefresh } from "./endpoints/psn-profile";
 import { TrophyDetailsGet } from "./endpoints/trophy-details";
-import { setCachedProfile } from "./services/cache";
-import { sendNpssoExpiryAlert } from "./services/email";
-import { fetchPSNProfile } from "./services/psn";
+import { refreshPSNProfile } from "./services/profile";
 
 const app = new Hono<{ Bindings: Env }>();
 
-// 根据 ALLOWED_DOMAINS 配置访问控制
+// CORS only applies to the public blog API.
 app.use(
-  "*",
+  "/api/*",
   cors({
     origin: (origin, c) => {
       const allowedDomainsRaw: string = c.env.ALLOWED_DOMAINS || "";
@@ -51,10 +49,34 @@ app.use(
   }),
 );
 
-const openapi = fromHono(app, {
-  docs_url: "/",
+app.use("/admin/*", async (c, next) => {
+  c.header("Cache-Control", "private, no-store");
+  // Only trust the runtime's Access context, including on alternate hostnames.
+  const { access } = c.executionCtx as ExecutionContext;
+  if (!access?.aud || access.aud !== c.env.ADMIN_ACCESS_AUD) {
+    return c.json({ error: "Access denied" }, 403);
+  }
+  if (
+    c.req.method === "POST" &&
+    c.req.header("Origin") !== new URL(c.req.url).origin
+  ) {
+    return c.json({ error: "Same-origin request required" }, 403);
+  }
+  await next();
+  // Chanfana returns its own Response for the docs and schemas.
+  c.header("Cache-Control", "private, no-store");
 });
 
+app.get("/admin", (c) => c.redirect("/admin/docs"));
+app.get("/admin/", (c) => c.redirect("/admin/docs"));
+
+const openapi = fromHono(app, {
+  docs_url: "/admin/docs",
+  openapi_url: "/admin/openapi.json",
+  redoc_url: null,
+});
+
+openapi.post("/admin/refresh", PSNProfileRefresh);
 openapi.get("/api/profile-summary", PSNProfileGet);
 openapi.get("/api/presence", PSNPresenceGet);
 openapi.get("/api/trophy-details/:npCommunicationId", TrophyDetailsGet);
@@ -66,23 +88,9 @@ export default {
     env: Env,
     ctx: ExecutionContext,
   ): Promise<void> {
-    ctx.waitUntil(
-      (async () => {
-        try {
-          const profile = await fetchPSNProfile(env.PSN_CACHE, env.PSN_NPSSO);
-          await setCachedProfile(env.PSN_CACHE, profile);
-        } catch (error) {
-          if (env.RESEND_API_KEY && env.ALERT_EMAIL) {
-            try {
-              await sendNpssoExpiryAlert(env.RESEND_API_KEY, env.ALERT_EMAIL);
-            } catch {
-              // Email sending failed, log it
-              console.error("Failed to send alert email");
-            }
-          }
-          throw error;
-        }
-      })(),
-    );
+    ctx.waitUntil(refreshPSNProfile(env));
   },
 };
+
+export { GameAdmin } from "./admin";
+export { GameContext } from "./context";

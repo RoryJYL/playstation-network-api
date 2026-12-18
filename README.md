@@ -6,10 +6,10 @@ Cloudflare Worker for fetching PSN profile data with caching support.
 
 - Fetch PSN user profile and trophy statistics
 - **Incremental trophy details caching** - Only fetches new platinum games
-- KV-based caching (24h TTL by default)
-- Force refresh with `?refresh=true` parameter
+- KV-based caching (configured for 12 hours)
+- Manual refresh via `POST /admin/refresh` in Swagger UI
 - Auto-refresh via Cron Triggers (every 6 hours)
-- **CORS-based access control** (configurable domain whitelist)
+- Configurable CORS for public reads and Cloudflare Access for administration
 - OpenAPI 3.1 documentation
 
 ## Setup
@@ -48,7 +48,8 @@ Update `ALLOWED_DOMAINS` in [wrangler.jsonc](wrangler.jsonc:15) for production:
 
 ```jsonc
 "vars": {
-  "CACHE_TTL_SECONDS": "86400",
+  "CACHE_TTL_SECONDS": "43200",
+  "ADMIN_ACCESS_AUD": "<Access application audience tag>",
   "ALLOWED_DOMAINS": "yourblog.com,anotherdomain.com"
 }
 ```
@@ -69,7 +70,13 @@ wrangler deploy
 
 ## Access Control
 
-This API uses **CORS-based access control** to restrict which domains can access the API from browsers.
+Open `/admin/docs` after signing in to Cloudflare Access. In Swagger UI, select **POST /admin/refresh** and use **Try it out** to refresh the profile and see the result. The request must come from the same origin. The schemas are served at `/admin/openapi.json` and `/admin/openapi.yaml`. ReDoc is disabled.
+
+The self-hosted Access application **PlayStation API Admin** covers `/admin` and its descendants. It uses the **Cloudflare account members** policy and a 24-hour session. If you recreate it, set `ADMIN_ACCESS_AUD` in `wrangler.jsonc` to its new audience tag. Without a matching Access context the Worker denies access. Version URLs are disabled to prevent access to old handlers. The production `/api/*` routes remain public.
+
+### Browser access to public data
+
+CORS controls which origins can read public API responses in browsers.
 
 **Configuration options:**
 
@@ -148,9 +155,11 @@ ID 体系）。游戏名一律用 presence 的本地化名——gamelist 接口�
 
 Fetch PSN profile with trophy statistics and platinum games list.
 
-**Query Parameters:**
+The Worker refreshes titles and covers from the 100 most recently played PS4/PS5 games in the account library. Trophy metadata fills missing fields and unmatched games. Trophy progress, platform and unlock times always come from PSN trophies.
 
-- `refresh` (optional): Set to `true` to force cache refresh
+KV key `psn:library:trophy-sets` links library `titleId` values to trophy set IDs. Each refresh makes at most one lookup for up to five new IDs. Empty sets are checked again after another play session. Failed lookups keep existing links and retry on a later refresh. The trophy detail endpoint reads the current title and cover from `platinum_games_index` so artwork changes need no new trophy downloads.
+
+Query parameters cannot force a refresh. Requests use the cache through its TTL. On expiry or a cache miss, the Worker requests new data. If the platform fails, public reads return the last snapshot or 502 when no snapshot exists. A failed manual refresh returns 502.
 
 **Response:**
 
@@ -225,29 +234,13 @@ Start local dev server:
 pnpm dev
 ```
 
-Open <http://localhost:8787> for API documentation.
+Run `pnpm typecheck` after installing dependencies and whenever Wrangler bindings change. It generates the ignored `worker-configuration.d.ts` before running TypeScript. `src/global.d.ts` declares secrets for checkouts without a local `.dev.vars`.
 
-### Testing Access Control
-
-You can test different access control modes:
-
-```bash
-# Test 1: Direct browser access
-# Open http://localhost:8787/api/psn in browser
-# Will work if ALLOWED_DOMAINS=* or if opened from allowed domain
-
-# Test 2: CORS preflight (from browser console)
-fetch('http://localhost:8787/api/psn')
-  .then(r => r.json())
-  .then(console.log)
-
-# Test 3: curl (bypasses CORS - works regardless of ALLOWED_DOMAINS)
-curl http://localhost:8787/api/psn
-```
+Run `pnpm test` with Node.js 24 to test the bundled Worker against mock platform responses and in-memory KV. No production credentials are required.
 
 ## Cache Configuration
 
-- Default TTL: 24 hours (86400 seconds)
+- Configured TTL is 12 hours (43200 seconds). Without a configured TTL the fallback is 24 hours.
 - Auto-refresh: Every 6 hours via Cron Trigger
 - Storage: Cloudflare KV
 

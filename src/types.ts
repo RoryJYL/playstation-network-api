@@ -16,6 +16,7 @@ export const PSNProfile = z.object({
       title: z.string(),
       iconUrl: z.string(),
       earnedDate: z.string(),
+      completedAt: z.string().nullable().optional(),
       earnedTrophies: z.object({
         bronze: z.number(),
         silver: z.number(),

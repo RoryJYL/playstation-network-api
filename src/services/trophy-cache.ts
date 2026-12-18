@@ -21,6 +21,7 @@ export interface TrophyDetails {
 export interface PlatinumGameIndexEntry {
   npCommunicationId: string;
   title: string;
+  iconUrl?: string; // 旧索引只有标题
   earnedDate: string;
   npServiceName: TrophyTitle["npServiceName"];
 }

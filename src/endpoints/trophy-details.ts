@@ -1,6 +1,9 @@
 import { OpenAPIRoute } from "chanfana";
 import { z } from "zod";
-import { getTrophyDetails } from "../services/trophy-cache";
+import {
+  getPlatinumGamesIndex,
+  getTrophyDetails,
+} from "../services/trophy-cache";
 import type { AppContext } from "../types";
 
 export class TrophyDetailsGet extends OpenAPIRoute {
@@ -62,6 +65,19 @@ export class TrophyDetailsGet extends OpenAPIRoute {
       );
     }
 
-    return c.json(details);
+    // 奖杯详情只在进度变化时刷新，当前标题和封面以档案索引为准。
+    const index = await getPlatinumGamesIndex(c.env.PSN_CACHE);
+    const game = index.games.find(
+      (g) => g.npCommunicationId === npCommunicationId,
+    );
+    if (!game?.iconUrl) return c.json(details);
+    return c.json({
+      ...details,
+      gameInfo: {
+        ...details.gameInfo,
+        title: game.title,
+        iconUrl: game.iconUrl,
+      },
+    });
   }
 }
