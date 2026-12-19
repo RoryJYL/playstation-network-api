@@ -103,10 +103,18 @@ test("the old docs are gone and admin requires the correct Access application", 
 test("blog reads remain public and refresh=true cannot bypass the cache", async (t) => {
   const { entries, request, upstream } = fixture(t);
   const timestamp = Date.now();
-  entries.set("psn:profile:data", { timestamp, data: { name: "cached" } });
+  const data = {
+    platinumGames: [
+      { npCommunicationId: "sample", title: "Sample", iconUrl: "img" },
+    ],
+  };
+  entries.set("psn:profile:data", { timestamp, data });
   entries.set("psn:presence:snapshot", { data: null, fetchedAt: timestamp });
   entries.set("psn:recent:game", { data: null, fetchedAt: timestamp });
-  entries.set("trophy_details:sample", { trophies: [] });
+  entries.set("trophy_details:sample", {
+    trophies: [],
+    gameInfo: { title: "Sample", iconUrl: "img" },
+  });
   for (const path of [
     "/api/profile-summary",
     "/api/profile-summary?refresh=true",
@@ -117,7 +125,7 @@ test("blog reads remain public and refresh=true cannot bypass the cache", async 
     assert.equal(res.status, 200, path);
     assert.equal(res.headers.get("Access-Control-Allow-Origin"), blog);
     if (path.includes("profile-summary"))
-      assert.deepEqual(await res.json(), { name: "cached" });
+      assert.deepEqual(await res.json(), data);
   }
   assert.equal(upstream.mock.callCount(), 0);
 });
@@ -485,4 +493,196 @@ test("each refresh links at most five games, retrying failures and replayed empt
   await f.refresh();
   const first = newGames.slice(0, 5).map((g) => g.titleId);
   assert.deepEqual(f.batches, [first, first, ["new-5"], ["new-3"]]);
+});
+
+test("only the published profile can authorize cached trophy details", async (t) => {
+  const { entries, request, upstream } = fixture(t);
+  const path = "/api/trophy-details/";
+  entries.set("trophy_details:NP01", {
+    trophies: [{ earned: true }],
+    gameInfo: { title: "old" },
+  });
+  entries.set("platinum_games_index", {
+    games: [{ npCommunicationId: "NP01", iconUrl: "old" }],
+  });
+  assert.equal((await request(`${path}NP01`)).status, 404);
+  entries.set("psn:profile:data", {
+    timestamp: Date.now(),
+    data: {
+      platinumGames: [
+        { npCommunicationId: "NP01", title: "Game", iconUrl: "img" },
+      ],
+    },
+  });
+  const visible = await request(`${path}NP01`);
+  assert.equal(visible.status, 200);
+  assert.equal(visible.headers.get("Cache-Control"), "no-store");
+  assert.equal((await visible.json()).gameInfo.title, "Game");
+  for (const id of ["a".repeat(65), "NP%20ID", "NP:01"]) {
+    assert.equal((await request(path + id)).status, 400);
+  }
+  entries.get("psn:profile:data").data.platinumGames = [];
+  const hidden = await request(`${path}NP01`);
+  assert.equal(hidden.status, 404);
+  assert.deepEqual(
+    await hidden.json(),
+    await (await request(`${path}NP02`)).json(),
+  );
+  assert.equal(upstream.mock.callCount(), 0);
+});
+
+test("a hidden trophy set disappears after refresh without deleting its historical cache", async (t) => {
+  const f = fixture(t);
+  mockPSN(f);
+  f.entries.set("trophy_details:NP01", { trophies: [{ earned: true }] });
+  f.upstream.mock.mockImplementation(async () =>
+    Response.json({
+      profile: {
+        onlineId: "me",
+        avatarUrls: [{ avatarUrl: "https://example.org/a.png" }],
+      },
+      earnedTrophies: { platinum: 1, gold: 0, silver: 0, bronze: 0 },
+      trophyTitles: [
+        {
+          npCommunicationId: "NP01",
+          hiddenFlag: true,
+          earnedTrophies: { platinum: 1 },
+        },
+      ],
+    }),
+  );
+  const res = await f.refresh(owner, origin);
+  assert.deepEqual((await res.json()).platinumGames, []);
+  assert.equal((await f.request("/api/trophy-details/NP01")).status, 404);
+  assert.ok(f.entries.has("trophy_details:NP01"));
+});
+
+test("legacy presence hides activity history and only matches the current title", async (t) => {
+  const { entries, request } = fixture(t);
+  const fetchedAt = Date.now();
+  const game = {
+    titleId: "A",
+    title: "Game",
+    platform: "PS5",
+    imageUrl: "icon",
+  };
+  const data = {
+    onlineStatus: "online",
+    game,
+    lastOnlineDate: "private",
+    availability: "available",
+    fetchedAt: "private",
+  };
+  const recent = {
+    title: "old",
+    firstPlayedDateTime: "private",
+    lastPlayedDateTime: "private",
+    titleIds: ["B"],
+    imageUrl: "wide",
+    playDuration: "PT1H",
+  };
+  entries.set("psn:presence:snapshot", { fetchedAt, data });
+  entries.set("psn:recent:game", { fetchedAt, data: recent });
+  const read = async () => (await request("/api/presence")).json();
+  assert.deepEqual(await read(), {
+    onlineStatus: "online",
+    game,
+    recentGame: null,
+  });
+  recent.titleIds.push("A");
+  assert.deepEqual(await read(), {
+    onlineStatus: "online",
+    game,
+    recentGame: { imageUrl: "wide", playDuration: "PT1H", titleIds: ["A"] },
+  });
+  data.onlineStatus = "offline";
+  assert.deepEqual(await read(), {
+    onlineStatus: "offline",
+    game: null,
+    recentGame: null,
+  });
+});
+
+function alertFixture(t) {
+  const f = fixture(t);
+  f.env.RESEND_API_KEY = "mock";
+  f.env.ALERT_EMAIL = "test@example.org";
+  const emails = [];
+  const logs = t.mock.method(console, "error", () => {});
+  function respond(fn) {
+    f.upstream.mock.mockImplementation(async (url, init) => {
+      if (new URL(url).hostname === "api.resend.com") {
+        emails.push(init);
+        return Response.json({ id: "test" });
+      }
+      return fn(url);
+    });
+  }
+  return { ...f, respond, emails, logs };
+}
+
+test("transport, profile and KV failures do not trigger credential alerts or log raw errors", async (t) => {
+  const { respond, refresh, entries, env, emails, logs } = alertFixture(t);
+  respond(() => {
+    throw new TypeError("private-token");
+  });
+  assert.equal((await refresh(owner, origin)).status, 502);
+  entries.set("psn_auth_tokens", {
+    accessToken: "mock",
+    expiresAt: Date.now() + 3600000,
+  });
+  assert.equal((await refresh(owner, origin)).status, 502);
+  entries.set("psn_auth_tokens", { refreshToken: "previous", expiresAt: 0 });
+  env.PSN_CACHE.put = async () => {
+    throw new Error("KV unavailable");
+  };
+  respond(() =>
+    Response.json({ access_token: "a", refresh_token: "b", expires_in: 3600 }),
+  );
+  assert.equal((await refresh(owner, origin)).status, 502);
+  assert.equal(emails.length, 0);
+  assert.doesNotMatch(
+    logs.mock.calls.flatMap((c) => c.arguments).join(" "),
+    /private-token/,
+  );
+});
+
+test("missing authorization redirect sends a neutral, deduplicated alert and preserves tokens", async (t) => {
+  const { respond, refresh, emails, entries } = alertFixture(t);
+  entries.set("psn_auth_tokens", { refreshToken: "previous", expiresAt: 0 });
+  respond(() => Response.json({ error: "invalid_grant" }));
+  assert.equal((await refresh(owner, origin)).status, 502);
+  assert.equal(entries.get("psn_auth_tokens").refreshToken, "previous");
+  assert.equal(emails.length, 1);
+  assert.match(JSON.parse(emails[0].body).text, /PSN_NPSSO/);
+  assert.match(
+    new Headers(emails[0].headers).get("Idempotency-Key"),
+    /^psn-auth-/,
+  );
+});
+
+test("a valid token refresh persists the rotated credentials and only publishes the profile", async (t) => {
+  const f = alertFixture(t);
+  f.entries.set("psn_auth_tokens", { refreshToken: "old", expiresAt: 0 });
+  f.respond((url) =>
+    new URL(url).pathname.endsWith("/token")
+      ? Response.json({
+          access_token: "fresh",
+          refresh_token: "rotated",
+          expires_in: 3600,
+        })
+      : Response.json({
+          profile: {
+            onlineId: "me",
+            avatarUrls: [{ avatarUrl: "https://example.org/a.png" }],
+          },
+          earnedTrophies: { platinum: 0, gold: 0, silver: 0, bronze: 0 },
+          trophyTitles: [],
+        }),
+  );
+  const res = await f.refresh(owner, origin);
+  assert.equal(res.status, 200);
+  assert.doesNotMatch(await res.text(), /rotated|fresh/);
+  assert.equal(f.entries.get("psn_auth_tokens").refreshToken, "rotated");
+  assert.equal(f.emails.length, 0);
 });

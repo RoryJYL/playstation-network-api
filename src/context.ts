@@ -6,7 +6,7 @@ import {
   getUserTrophiesEarnedForTitle,
 } from "psn-api";
 import { allPages } from "./context-pages";
-import { getValidAccessToken } from "./services/psn";
+import { getValidAccessToken } from "./services/auth";
 import { getHeaderOverrides } from "./utils/header-overrides";
 
 function seconds(duration?: string) {

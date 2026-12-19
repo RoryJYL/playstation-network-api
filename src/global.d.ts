@@ -3,5 +3,4 @@ interface Env {
   PSN_NPSSO: string;
   RESEND_API_KEY?: string;
   ALERT_EMAIL?: string;
-  ADMIN_SECRET?: string;
 }

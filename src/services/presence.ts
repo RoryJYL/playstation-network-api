@@ -1,6 +1,6 @@
 import { getBasicPresence, getUserPlayedGames } from "psn-api";
 import type { PSNPresenceCore, PSNPresenceData, PSNRecentGame } from "../types";
-import { getValidAccessToken } from "./psn";
+import { getValidAccessToken } from "./auth";
 
 const PRESENCE_KEY = "psn:presence:snapshot";
 const RECENT_KEY = "psn:recent:game";
@@ -75,42 +75,17 @@ function normalizePlatform(platform?: string): "PS5" | "PS4" | null {
   return null;
 }
 
-/**
- * gamelist 的 category 只能部分映射到平台：psn-api 里还可能是 pspc_game（PC）、
- * ps3_game、unknown。映射不上就返回 null，不要拿 "不是 PS5 就 PS4" 猜。
- */
-function toRecentPlatform(category?: string): "PS5" | "PS4" | null {
-  switch (category) {
-    case "ps5_native_game":
-      return "PS5";
-    case "ps4_game":
-      return "PS4";
-    default:
-      return null;
-  }
-}
-
 function toCore(
   raw: Awaited<ReturnType<typeof getBasicPresence>>,
-  now: number,
 ): PSNPresenceCore {
   const presence = raw?.basicPresence;
+  const status =
+    presence?.primaryPlatformInfo?.onlineStatus ?? presence?.onlineStatus;
+  if (status !== "online") return { onlineStatus: "offline", game: null };
   const playing = presence?.gameTitleInfoList?.[0];
 
   return {
-    onlineStatus:
-      presence?.primaryPlatformInfo?.onlineStatus ??
-      presence?.onlineStatus ??
-      "offline",
-    availability: presence?.availability ?? "unavailable",
-    platform: normalizePlatform(
-      presence?.primaryPlatformInfo?.platform ?? presence?.platform,
-    ),
-    lastOnlineDate:
-      presence?.lastOnlineDate ??
-      presence?.lastAvailableDate ??
-      presence?.primaryPlatformInfo?.lastOnlineDate ??
-      null,
+    onlineStatus: "online",
     game: playing
       ? {
           title: playing.titleName,
@@ -120,7 +95,6 @@ function toCore(
           titleId: playing.npTitleId ?? null,
         }
       : null,
-    fetchedAt: new Date(now).toISOString(),
   };
 }
 
@@ -137,11 +111,7 @@ function toRecentGame(
     images.find((image) => image.type === "FOUR_BY_THREE_BANNER");
 
   return {
-    title: game.localizedName || game.name,
     imageUrl: artwork?.url ?? game.imageUrl ?? null,
-    platform: toRecentPlatform(game.category),
-    lastPlayedDateTime: game.lastPlayedDateTime,
-    firstPlayedDateTime: game.firstPlayedDateTime,
     playDuration: game.playDuration ?? null,
     // 与 presence 的 npTitleId 同一套体系，可用来判断「正在玩的」是哪一条
     titleIds: [...(game.concept?.titleIds ?? []), game.titleId],
@@ -155,12 +125,12 @@ async function refreshPresence(
   now: number,
 ): Promise<Snapshot<PSNPresenceCore>> {
   try {
-    const data = toCore(await getBasicPresence({ accessToken }, "me"), now);
+    const data = toCore(await getBasicPresence({ accessToken }, "me"));
     const next: Snapshot<PSNPresenceCore> = { data, fetchedAt: now };
     await writeSnapshot(kv, PRESENCE_KEY, next);
     return next;
-  } catch (error) {
-    console.error("Failed to fetch PSN presence", error);
+  } catch {
+    console.error("Failed to fetch PSN presence");
     return markFailed(kv, PRESENCE_KEY, previous, now);
   }
 }
@@ -178,9 +148,9 @@ async function refreshRecentGame(
     const next: Snapshot<PSNRecentGame> = { data, fetchedAt: now };
     await writeSnapshot(kv, RECENT_KEY, next);
     return next;
-  } catch (error) {
+  } catch {
     // 最近玩的游戏只是锦上添花，失败不影响在线状态
-    console.error("Failed to fetch recently played games", error);
+    console.error("Failed to fetch recently played games");
     return markFailed(kv, RECENT_KEY, previous, now);
   }
 }
@@ -207,12 +177,10 @@ export async function getPresence(
   const refreshRecentNeeded = needsRefresh(recentSnapshot, RECENT_TTL_MS, now);
 
   if (refreshPresenceNeeded || refreshRecentNeeded) {
-    const accessToken = await getValidAccessToken(kv, npsso).catch(
-      (error: unknown) => {
-        console.error("Failed to obtain PSN access token", error);
-        return null;
-      },
-    );
+    const accessToken = await getValidAccessToken(kv, npsso).catch(() => {
+      console.error("Failed to obtain PSN access token");
+      return null;
+    });
 
     if (accessToken) {
       if (refreshPresenceNeeded) {

@@ -19,6 +19,7 @@ export class PSNProfileGet extends OpenAPIRoute {
   };
 
   async handle(c: AppContext) {
+    c.header("Cache-Control", "no-store");
     const cached = await getCachedProfile(c.env.PSN_CACHE);
     const ttl = Number(c.env.CACHE_TTL_SECONDS) || 86400;
     if (cached && Date.now() - cached.timestamp <= ttl * 1000) {

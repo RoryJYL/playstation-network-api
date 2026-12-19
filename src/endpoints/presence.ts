@@ -48,6 +48,22 @@ export class PSNPresenceGet extends OpenAPIRoute {
       return c.json(null);
     }
 
-    return c.json(parsed.data);
+    // Apply the same rules to legacy snapshots, including during cooldown.
+    if (!parsed.data) return c.json(null);
+    const { onlineStatus, game, recentGame } = parsed.data;
+    if (onlineStatus !== "online" || !game)
+      return c.json({ onlineStatus, game: null, recentGame: null });
+
+    // Keep the blog's matching contract, without disclosing other editions
+    // or the last played game when it differs from the current game.
+    const id = game.titleId;
+    return c.json({
+      onlineStatus,
+      game,
+      recentGame:
+        id && recentGame?.titleIds.includes(id)
+          ? { ...recentGame, titleIds: [id] }
+          : null,
+    });
   }
 }
