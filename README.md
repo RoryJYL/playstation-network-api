@@ -5,7 +5,7 @@ Cloudflare Worker for fetching PSN profile data with caching support.
 ## Features
 
 - Fetch PSN user profile and trophy statistics
-- **Incremental trophy details caching** - Only fetches new platinum games
+- **Incremental trophy details caching** - Fetches new and changed platinum games
 - KV-based caching (configured for 12 hours)
 - Manual refresh via `POST /admin/refresh` in Swagger UI
 - Auto-refresh via Cron Triggers (every 6 hours)
@@ -110,46 +110,21 @@ ALLOWED_DOMAINS=yourblog.com,www.yourblog.com,localhost:3000
 
 ### GET /api/presence
 
-在线状态 + 最近玩的游戏。KV 快照缓存：在线状态 5 分钟、最近玩的游戏 30 分钟；
-任何一次失败（含拿不到访问令牌）都进入 5 分钟冷却期，保证访客量不会把 PSN
-打到 429。
-
-在线状态超过 15 分钟没刷新成功就整体返回 `null`：「正在玩」是此刻的事，
-一直挂着过期的状态比不显示更糟。
-
-**Response:**
+Only the current game is public. The Worker caches presence for five minutes and recent metadata for 30 minutes. It uses the recent artwork and duration only when the current `npTitleId` exactly matches the played edition's `titleId`. If the editions differ or either ID is unavailable, the Worker keeps the current game's icon and returns `null` for the duration. A list of related editions in an older snapshot cannot establish a match.
 
 ```json
 {
   "onlineStatus": "online",
-  "availability": "availableToPlay",
-  "platform": "PS5",
-  "lastOnlineDate": "2024-01-01T00:00:00.000Z",
   "game": {
     "title": "Game Title",
-    "imageUrl": "https://...",
+    "imageUrl": "https://example.org/banner.jpg",
     "platform": "PS5",
-    "titleId": "PPSA10409_00"
-  },
-  "recentGame": {
-    "title": "Game Title",
-    "imageUrl": "https://...",
-    "platform": "PS5",
-    "lastPlayedDateTime": "2024-01-01T00:00:00.000Z",
-    "playDuration": "PT172H21M41S",
-    "titleIds": ["PPSA10409_00"]
-  },
-  "fetchedAt": "2024-01-01T00:00:00.000Z"
+    "playDuration": "PT172H21M41S"
+  }
 }
 ```
 
-`game` 为 `null` 表示没在玩游戏，`recentGame` 为 `null` 表示拿不到 gamelist，
-在线状态本身拿不到（或已经过期）时整个响应为 `null`。
-
-前端只在 `onlineStatus === "online"` 且 `game` 非空时展示卡片；`recentGame` 的作用
-是给在线状态补两样 presence 给不了的东西：`SIXTEEN_BY_NINE_BANNER`（3840×2160）
-原图和 `playDuration`。两者靠 `recentGame.titleIds` 与 `game.titleId` 关联（同一套
-ID 体系）。游戏名一律用 presence 的本地化名——gamelist 接口不吃 locale 参数。
+When offline or idle, `game` is `null`. Unavailable presence or a snapshot older than 15 minutes returns `null`. Failed reads have a five-minute cooldown. Clients read the resolved artwork and duration directly from `game`. The response omits title IDs, recent history and activity timestamps.
 
 ### GET /api/profile-summary
 
@@ -157,7 +132,7 @@ Fetch PSN profile with trophy statistics and platinum games list.
 
 The Worker refreshes titles and covers from the 100 most recently played PS4/PS5 games in the account library. Trophy metadata fills missing fields and unmatched games. Trophy progress, platform and unlock times always come from PSN trophies.
 
-KV key `psn:library:trophy-sets` links library `titleId` values to trophy set IDs. Each refresh makes at most one lookup for up to five new IDs. Empty sets are checked again after another play session. Failed lookups keep existing links and retry on a later refresh. The trophy detail endpoint reads the current title and cover from `platinum_games_index` so artwork changes need no new trophy downloads.
+KV key `psn:library:trophy-sets` links library `titleId` values to trophy set IDs. Each refresh makes at most one lookup for up to five new IDs. Empty sets are checked again after another play session. Failed lookups keep existing links and retry on a later refresh. The trophy detail endpoint reads the current title and cover from the published profile so artwork changes need no new trophy downloads.
 
 Query parameters cannot force a refresh. Requests use the cache through its TTL. On expiry or a cache miss, the Worker requests new data. If the platform fails, public reads return the last snapshot or 502 when no snapshot exists. A failed manual refresh returns 502.
 
@@ -193,7 +168,9 @@ Query parameters cannot force a refresh. Requests use the cache through its TTL.
 
 ### GET /api/trophy-details/:npCommunicationId
 
-Get detailed trophy information for a specific platinum game.
+Only games in the published platinum list can return details. Invalid IDs return 400. Missing or unpublished games return 404 even if historic details or an old sync index remain in KV.
+
+Visibility follows the last successful refresh and KV propagation. After hiding a game, verify the new profile and rebuild any prerendered blog pages. Profile and detail responses send `Cache-Control: no-store`.
 
 **Parameters:**
 
@@ -248,84 +225,8 @@ Modify `CACHE_TTL_SECONDS` in [wrangler.jsonc](wrangler.jsonc) to change cache d
 
 ### Trophy Details Caching
 
-Trophy details are cached incrementally to avoid PSN API rate limiting:
+Cron and the Access-protected manual refresh update new or changed trophy sets. The sync index omits failed downloads so the next run can retry them. Large initial imports must fit the Worker request budget.
 
-**How it works:**
+### Authorization alerts
 
-1. **First-time setup**: Run the initialization script to populate trophy details for all existing platinum games
-2. **Incremental updates**: The cron job (every 6 hours) automatically detects new platinum games and only fetches details for those
-3. **Rate limiting**: 300ms delay between each trophy detail request to avoid being blocked by PSN
-
-**Initial setup (one-time):**
-
-The initial trophy cache population should be done manually to avoid timeout issues with Cloudflare Worker's free tier limits.
-
-**Option A: Run as a local script (recommended)**
-
-```bash
-# Set your PSN_NPSSO environment variable
-export PSN_NPSSO=your_npsso_token
-
-# Configure wrangler to connect to remote KV
-# Then run the initialization script (needs manual KV integration)
-npx tsx scripts/init-trophy-cache.ts
-```
-
-**Option B: Trigger via scheduled event**
-
-Let the first cron execution populate the cache naturally. This works if you have a small number of platinum games (<10).
-
-**Option C: Manually add to KV**
-
-Use `wrangler kv:key put` to manually populate the cache:
-
-```bash
-# Example: Add trophy details for a game
-wrangler kv:key put --binding=PSN_CACHE "trophy_details:NPWR12345_00" '{"trophies":{...},"gameInfo":{...},"updatedAt":"..."}'
-
-# Add the index
-wrangler kv:key put --binding=PSN_CACHE "platinum_games_index" '{"games":[...],"lastUpdated":"..."}'
-```
-
-**After initialization:**
-
-The cron job will automatically maintain the cache:
-- Detects new platinum games every 6 hours
-- Only fetches trophy details for new games (not existing ones)
-- Updates the index to track all platinum games
-
-**Monitoring:**
-
-Check Worker logs to see incremental updates:
-
-```bash
-wrangler tail
-```
-
-You should see messages like:
-```
-发现 2 个新白金游戏，开始获取详情...
-正在获取 Game Title 的奖杯详情...
-索引已更新，共 34 个白金游戏
-```
-
-## Project Structure
-
-```text
-src/
-├── index.ts                    # Main router with CORS configuration
-├── types.ts                    # Type definitions
-├── endpoints/
-│   ├── psn-profile.ts         # PSN profile summary endpoint
-│   └── trophy-details.ts      # Trophy details endpoint
-├── services/
-│   ├── psn.ts                 # PSN data fetching with incremental updates
-│   ├── cache.ts               # KV cache layer
-│   ├── trophy-cache.ts        # Trophy details KV operations
-│   └── email.ts               # Email alert service
-└── utils/
-    └── rate-limiter.ts        # Rate limiting utilities
-
-scripts/
-└── init-trophy-cache.ts       # One-time trophy cache initialization
-```
+With `RESEND_API_KEY` and `ALERT_EMAIL` configured, a profile refresh that cannot obtain an authorization redirect from PSN sends an alert. The SDK cannot confirm why the redirect was absent. Check service status before replacing `PSN_NPSSO`. Messages share a Resend idempotency key per six-hour UTC window. Transport exceptions, profile failures and KV failures do not trigger a credential alert.

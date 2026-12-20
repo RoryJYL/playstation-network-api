@@ -1,8 +1,4 @@
 import {
-  type AuthTokensResponse,
-  exchangeAccessCodeForAuthTokens,
-  exchangeNpssoForAccessCode,
-  exchangeRefreshTokenForAuthTokens,
   getProfileFromUserName,
   getTitleTrophies,
   getUserTitles,
@@ -12,6 +8,7 @@ import {
 import type { PSNProfileData } from "../types";
 import { getHeaderOverrides } from "../utils/header-overrides";
 import { sleep } from "../utils/rate-limiter";
+import { getValidAccessToken } from "./auth";
 import { libraryByTrophySet } from "./game-library";
 import {
   getPlatinumGamesIndex,
@@ -21,79 +18,6 @@ import {
   type TrophyDetails,
   updatePlatinumGamesIndex,
 } from "./trophy-cache";
-
-interface AuthTokens {
-  accessToken: string;
-  refreshToken: string;
-  /** access token 过期时间戳（ms）。老数据没这个字段，一律当已过期 */
-  expiresAt: number;
-}
-
-const TOKEN_STORAGE_KEY = "psn_auth_tokens";
-/** 提前 1 分钟视为过期，避免拿到一个刚好过期的令牌 */
-const TOKEN_EXPIRY_MARGIN_MS = 60 * 1000;
-
-async function getStoredTokens(kv: KVNamespace): Promise<AuthTokens | null> {
-  const stored = await kv.get(TOKEN_STORAGE_KEY, "json");
-  return stored as AuthTokens | null;
-}
-
-async function saveTokens(kv: KVNamespace, tokens: AuthTokens): Promise<void> {
-  await kv.put(TOKEN_STORAGE_KEY, JSON.stringify(tokens));
-}
-
-function toAuthTokens(tokens: AuthTokensResponse): AuthTokens {
-  return {
-    accessToken: tokens.accessToken,
-    refreshToken: tokens.refreshToken,
-    expiresAt: Date.now() + tokens.expiresIn * 1000,
-  };
-}
-
-async function getAuthTokensFromNpsso(npsso: string): Promise<AuthTokens> {
-  const authCode = await exchangeNpssoForAccessCode(npsso);
-  return toAuthTokens(await exchangeAccessCodeForAuthTokens(authCode));
-}
-
-export async function getValidAccessToken(
-  kv: KVNamespace,
-  npsso: string,
-): Promise<string> {
-  const stored = await getStoredTokens(kv);
-
-  // access token 有效期约 1 小时。以前每次调用都先打一遍 refresh 端点，profile
-  // 12 小时刷一次时无所谓，presence 5 分钟一次就变成一天几百次——没必要。
-  if (
-    stored?.accessToken &&
-    stored.expiresAt - TOKEN_EXPIRY_MARGIN_MS > Date.now()
-  ) {
-    return stored.accessToken;
-  }
-
-  // Try refresh token first
-  if (stored?.refreshToken) {
-    try {
-      const tokens = toAuthTokens(
-        await exchangeRefreshTokenForAuthTokens(stored.refreshToken),
-      );
-      await saveTokens(kv, tokens);
-      return tokens.accessToken;
-    } catch (error) {
-      // Refresh failed, fall through to npsso
-      console.error("Failed to refresh access token", error);
-    }
-  }
-
-  // Fallback to npsso
-  try {
-    const tokens = await getAuthTokensFromNpsso(npsso);
-    await saveTokens(kv, tokens);
-    return tokens.accessToken;
-  } catch (error) {
-    console.error("Failed to get valid access token", error);
-    throw error;
-  }
-}
 
 /**
  * Refresh trophy details for games whose cached data is stale (incremental update)
@@ -184,8 +108,8 @@ async function refreshStalePlatinumGamesTrophies(
       if (staleGames.indexOf(game) < staleGames.length - 1) {
         await sleep(300);
       }
-    } catch (error) {
-      console.error(`获取 ${game.title} 详情失败:`, error);
+    } catch {
+      console.error("PSN trophy details unavailable");
       failedGames.push(game.npCommunicationId);
     }
   }
@@ -207,8 +131,9 @@ export async function fetchPSNProfile(
   kv: KVNamespace,
   npsso: string,
 ): Promise<PSNProfileData> {
+  const accessToken = await getValidAccessToken(kv, npsso);
+  let stage = "upstream";
   try {
-    const accessToken = await getValidAccessToken(kv, npsso);
     const headerOverrides = getHeaderOverrides();
 
     const [{ profile: userProfile }, trophySummary, titlesResponse] =
@@ -255,6 +180,7 @@ export async function fetchPSNProfile(
       }),
     );
 
+    stage = "trophy cache";
     const fresh = await refreshStalePlatinumGamesTrophies(
       kv,
       accessToken,
@@ -279,6 +205,7 @@ export async function fetchPSNProfile(
       }),
     );
 
+    stage = "profile data";
     // avatar url is http, need to convert to https
     const avatarUrl = userProfile.avatarUrls[0].avatarUrl.replace(
       "http://",
@@ -299,8 +226,7 @@ export async function fetchPSNProfile(
       platinumTrophies: trophySummary.earnedTrophies.platinum,
       platinumGames: platinumGamesWithDetails,
     };
-  } catch (error) {
-    console.error("Failed to fetch PSN profile", error);
-    throw error;
+  } catch {
+    throw new Error(`PSN profile collection failed (${stage})`);
   }
 }

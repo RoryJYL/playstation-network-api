@@ -29,11 +29,6 @@ export const PSNProfile = z.object({
       trophyDetails: z
         .object({
           trophies: z.array(z.unknown()),
-          gameInfo: z.object({
-            title: z.string(),
-            iconUrl: z.string(),
-            earnedDate: z.string(),
-          }),
           updatedAt: z.string(),
         })
         .optional(), // Optional: may not be cached yet
@@ -44,34 +39,15 @@ export const PSNProfile = z.object({
 export type PSNProfileData = z.infer<typeof PSNProfile>;
 
 export const PSNPresence = z.object({
-  onlineStatus: z.string(),
-  availability: z.string(),
-  platform: z.string().nullable(),
-  lastOnlineDate: z.string().nullable(),
+  onlineStatus: z.enum(["online", "offline"]),
   game: z
     .object({
       title: z.string(),
       imageUrl: z.string().nullable(),
       platform: z.string().nullable(),
-      titleId: z.string().nullable(),
-    })
-    .nullable(),
-  recentGame: z
-    .object({
-      title: z.string(),
-      imageUrl: z.string().nullable(),
-      platform: z.string().nullable(),
-      lastPlayedDateTime: z.string(),
-      firstPlayedDateTime: z.string(),
       playDuration: z.string().nullable(),
-      titleIds: z.array(z.string()),
     })
     .nullable(),
-  fetchedAt: z.string(),
 });
 
 export type PSNPresenceData = z.infer<typeof PSNPresence>;
-
-/** 在线状态部分（不含最近玩的游戏，两者缓存周期不同） */
-export type PSNPresenceCore = Omit<PSNPresenceData, "recentGame">;
-export type PSNRecentGame = NonNullable<PSNPresenceData["recentGame"]>;
