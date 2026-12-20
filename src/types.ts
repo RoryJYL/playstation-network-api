@@ -45,20 +45,9 @@ export const PSNPresence = z.object({
       title: z.string(),
       imageUrl: z.string().nullable(),
       platform: z.string().nullable(),
-      titleId: z.string().nullable(),
-    })
-    .nullable(),
-  recentGame: z
-    .object({
-      imageUrl: z.string().nullable(),
       playDuration: z.string().nullable(),
-      titleIds: z.array(z.string()),
     })
     .nullable(),
 });
 
 export type PSNPresenceData = z.infer<typeof PSNPresence>;
-
-/** 在线状态部分（不含最近玩的游戏，两者缓存周期不同） */
-export type PSNPresenceCore = Omit<PSNPresenceData, "recentGame">;
-export type PSNRecentGame = NonNullable<PSNPresenceData["recentGame"]>;

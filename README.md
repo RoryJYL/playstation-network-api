@@ -110,26 +110,21 @@ ALLOWED_DOMAINS=yourblog.com,www.yourblog.com,localhost:3000
 
 ### GET /api/presence
 
-Only the current game is public. The Worker caches presence for five minutes and recent metadata for 30 minutes. When the current title matches the recent game, the blog receives its artwork, duration and only the matching ID. Other history, activity timestamps and availability are omitted, including when reading old snapshots.
+Only the current game is public. The Worker caches presence for five minutes and recent metadata for 30 minutes. It uses the recent artwork and duration only when the current `npTitleId` exactly matches the played edition's `titleId`. If the editions differ or either ID is unavailable, the Worker keeps the current game's icon and returns `null` for the duration. A list of related editions in an older snapshot cannot establish a match.
 
 ```json
 {
   "onlineStatus": "online",
   "game": {
     "title": "Game Title",
-    "imageUrl": "https://example.org/icon.jpg",
-    "platform": "PS5",
-    "titleId": "PPSA10409_00"
-  },
-  "recentGame": {
     "imageUrl": "https://example.org/banner.jpg",
-    "playDuration": "PT172H21M41S",
-    "titleIds": ["PPSA10409_00"]
+    "platform": "PS5",
+    "playDuration": "PT172H21M41S"
   }
 }
 ```
 
-When offline or idle both game fields are `null`. Unknown presence or a snapshot older than 15 minutes returns `null`. Failed reads have a five-minute cooldown.
+When offline or idle, `game` is `null`. Unavailable presence or a snapshot older than 15 minutes returns `null`. Failed reads have a five-minute cooldown. Clients read the resolved artwork and duration directly from `game`. The response omits title IDs, recent history and activity timestamps.
 
 ### GET /api/profile-summary
 

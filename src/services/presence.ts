@@ -1,5 +1,5 @@
 import { getBasicPresence, getUserPlayedGames } from "psn-api";
-import type { PSNPresenceCore, PSNPresenceData, PSNRecentGame } from "../types";
+import type { PSNPresenceData } from "../types";
 import { getValidAccessToken } from "./auth";
 
 const PRESENCE_KEY = "psn:presence:snapshot";
@@ -19,6 +19,23 @@ const FAIL_COOLDOWN_MS = 5 * 60 * 1000;
  */
 const PRESENCE_STALE_MS = 15 * 60 * 1000;
 
+// 两份快照独立刷新，版本 ID 只在服务端用于匹配。
+interface PSNPresenceCore {
+  onlineStatus: "online" | "offline";
+  game: {
+    titleId: string | null;
+    title: string;
+    platform: string | null;
+    imageUrl: string | null;
+  } | null;
+}
+
+interface PSNRecentGame {
+  titleId: string;
+  imageUrl: string | null;
+  playDuration: string | null;
+}
+
 interface Snapshot<T> {
   data: T | null;
   fetchedAt: number;
@@ -37,7 +54,12 @@ async function writeSnapshot<T>(
   key: string,
   snapshot: Snapshot<T>,
 ): Promise<void> {
-  await kv.put(key, JSON.stringify(snapshot), { expirationTtl: 3600 });
+  try {
+    await kv.put(key, JSON.stringify(snapshot), { expirationTtl: 3600 });
+  } catch {
+    // 写入失败也要使用已取得的最新状态，不能把之前的游戏重新公开。
+    console.error("Failed to cache PSN presence snapshot");
+  }
 }
 
 /** 拉取失败：保留旧数据，但写入冷却期，避免把 PSN 打到 429 */
@@ -102,7 +124,7 @@ function toRecentGame(
   raw: Awaited<ReturnType<typeof getUserPlayedGames>>,
 ): PSNRecentGame | null {
   const game = raw?.titles?.[0];
-  if (!game) return null;
+  if (!game?.titleId) return null;
 
   // 按展示效果排序取图：16:9 宽幅 > 4:3 banner > 方形图标
   const images = game.concept?.media?.images ?? [];
@@ -111,10 +133,29 @@ function toRecentGame(
     images.find((image) => image.type === "FOUR_BY_THREE_BANNER");
 
   return {
+    titleId: game.titleId,
     imageUrl: artwork?.url ?? game.imageUrl ?? null,
     playDuration: game.playDuration ?? null,
-    // 与 presence 的 npTitleId 同一套体系，可用来判断「正在玩的」是哪一条
-    titleIds: [...(game.concept?.titleIds ?? []), game.titleId],
+  };
+}
+
+function publicPresence(
+  { onlineStatus, game }: PSNPresenceCore,
+  recent: PSNRecentGame | null,
+): PSNPresenceData {
+  if (onlineStatus !== "online" || !game) return { onlineStatus, game: null };
+
+  // 同一 concept 下可有多个版本。旧快照只有 titleIds，无法确认时长属于哪个版本。
+  const match =
+    game.titleId && game.titleId === recent?.titleId ? recent : null;
+  return {
+    onlineStatus,
+    game: {
+      title: game.title,
+      platform: game.platform,
+      imageUrl: match?.imageUrl ?? game.imageUrl,
+      playDuration: match?.playDuration ?? null,
+    },
   };
 }
 
@@ -156,7 +197,7 @@ async function refreshRecentGame(
 }
 
 /**
- * 返回在线状态 + 最近玩的游戏。命中缓存直接返回，否则向 PSN 拉取。
+ * 返回在线状态和当前游戏。命中缓存直接返回，否则向 PSN 拉取。
  *
  * 任何一次失败（包括拿不到令牌）都会进入冷却期，保证访客量不会把 PSN 打到
  * 429；数据太旧或压根拿不到时返回 null，让前端把整块藏起来。
@@ -219,8 +260,5 @@ export async function getPresence(
     return null;
   }
 
-  return {
-    ...presenceSnapshot.data,
-    recentGame: recentSnapshot?.data ?? null,
-  };
+  return publicPresence(presenceSnapshot.data, recentSnapshot?.data ?? null);
 }

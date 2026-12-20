@@ -557,8 +557,8 @@ test("a hidden trophy set disappears after refresh without deleting its historic
   assert.ok(f.entries.has("trophy_details:NP01"));
 });
 
-test("legacy presence hides activity history and only matches the current title", async (t) => {
-  const { entries, request } = fixture(t);
+test("legacy title lists cannot authorize recent metadata, even during cooldown", async (t) => {
+  const { entries, request, upstream } = fixture(t);
   const fetchedAt = Date.now();
   const game = {
     titleId: "A",
@@ -577,30 +577,149 @@ test("legacy presence hides activity history and only matches the current title"
     title: "old",
     firstPlayedDateTime: "private",
     lastPlayedDateTime: "private",
-    titleIds: ["B"],
+    titleIds: ["A", "B"],
     imageUrl: "wide",
     playDuration: "PT1H",
   };
   entries.set("psn:presence:snapshot", { fetchedAt, data });
-  entries.set("psn:recent:game", { fetchedAt, data: recent });
+  entries.set("psn:recent:game", {
+    fetchedAt: fetchedAt - 31 * 60 * 1000,
+    failUntil: fetchedAt + 60000,
+    data: recent,
+  });
   const read = async () => (await request("/api/presence")).json();
   assert.deepEqual(await read(), {
     onlineStatus: "online",
-    game,
-    recentGame: null,
-  });
-  recent.titleIds.push("A");
-  assert.deepEqual(await read(), {
-    onlineStatus: "online",
-    game,
-    recentGame: { imageUrl: "wide", playDuration: "PT1H", titleIds: ["A"] },
+    game: {
+      title: "Game",
+      platform: "PS5",
+      imageUrl: "icon",
+      playDuration: null,
+    },
   });
   data.onlineStatus = "offline";
+  assert.deepEqual(await read(), { onlineStatus: "offline", game: null });
+  assert.equal(upstream.mock.callCount(), 0);
+});
+
+test("PSN presence enriches only the exact edition, including after a console switch", async (t) => {
+  const f = fixture(t);
+  mockPSN(f);
+  const { entries, request, upstream } = f;
+  const ps4 = "CUSA00001_00";
+  const ps5 = "PPSA00001_00";
+  const playing = {
+    titleName: "当前游戏",
+    npTitleId: ps4,
+    launchPlatform: "PS4",
+    npTitleIconUrl: "icon",
+  };
+  const recent = {
+    titleId: ps4,
+    name: "Previous title",
+    playDuration: "PT90H",
+    concept: {
+      titleIds: [ps4, ps5],
+      media: { images: [{ type: "SIXTEEN_BY_NINE_BANNER", url: "banner" }] },
+    },
+  };
+  upstream.mock.mockImplementation(async (url) =>
+    Response.json(
+      url.includes("basicPresences")
+        ? {
+            basicPresence: {
+              primaryPlatformInfo: { onlineStatus: "online" },
+              gameTitleInfoList: [playing],
+            },
+          }
+        : { titles: [recent] },
+    ),
+  );
+  const read = async () => (await request("/api/presence")).json();
+  const expected = {
+    onlineStatus: "online",
+    game: {
+      title: "当前游戏",
+      platform: "PS4",
+      imageUrl: "banner",
+      playDuration: "PT90H",
+    },
+  };
+  assert.deepEqual(await read(), expected);
+  assert.deepEqual(await read(), expected);
+  assert.equal(upstream.mock.callCount(), 2);
+
+  // Presence refreshes before the 30-minute recent game cache.
+  playing.npTitleId = ps5;
+  playing.launchPlatform = "PS5";
+  entries.get("psn:presence:snapshot").fetchedAt -= 6 * 60 * 1000;
   assert.deepEqual(await read(), {
-    onlineStatus: "offline",
-    game: null,
-    recentGame: null,
+    onlineStatus: "online",
+    game: {
+      title: "当前游戏",
+      platform: "PS5",
+      imageUrl: "icon",
+      playDuration: null,
+    },
   });
+  assert.equal(upstream.mock.callCount(), 3);
+});
+
+test("missing title IDs never match and idle presence has no game", async (t) => {
+  const { entries, request } = fixture(t);
+  const fetchedAt = Date.now();
+  const game = {
+    title: "Game",
+    platform: null,
+    imageUrl: "icon",
+    titleId: null,
+  };
+  const data = { onlineStatus: "online", game };
+  entries.set("psn:presence:snapshot", { fetchedAt, data });
+  entries.set("psn:recent:game", {
+    fetchedAt,
+    data: { titleId: null, imageUrl: "private", playDuration: "PT1H" },
+  });
+  const read = async () => (await request("/api/presence")).json();
+  assert.deepEqual(await read(), {
+    onlineStatus: "online",
+    game: {
+      title: "Game",
+      platform: null,
+      imageUrl: "icon",
+      playDuration: null,
+    },
+  });
+  data.game = null;
+  assert.deepEqual(await read(), { onlineStatus: "online", game: null });
+});
+
+test("a failed KV write cannot revive the previous PSN game after going offline", async (t) => {
+  const f = fixture(t);
+  mockPSN(f);
+  const { entries, env, request, upstream } = f;
+  t.mock.method(console, "error", () => {});
+  const game = {
+    title: "Game",
+    titleId: "A",
+    platform: "PS4",
+    imageUrl: "icon",
+  };
+  entries.set("psn:presence:snapshot", {
+    fetchedAt: Date.now() - 6 * 60 * 1000,
+    data: { onlineStatus: "online", game },
+  });
+  entries.set("psn:recent:game", { fetchedAt: Date.now(), data: null });
+  upstream.mock.mockImplementation(async () =>
+    Response.json({ basicPresence: { onlineStatus: "offline" } }),
+  );
+  const put = t.mock.method(env.PSN_CACHE, "put");
+  put.mock.mockImplementationOnce(async () => {
+    throw new Error("KV unavailable");
+  });
+  const res = await request("/api/presence");
+  assert.deepEqual(await res.json(), { onlineStatus: "offline", game: null });
+  assert.equal(put.mock.callCount(), 1);
 });
 
 function alertFixture(t) {
