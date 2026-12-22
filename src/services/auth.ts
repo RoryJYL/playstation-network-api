@@ -9,6 +9,7 @@ interface AuthTokens {
   accessToken: string;
   refreshToken: string;
   expiresAt: number;
+  refreshExpiresAt?: number;
 }
 
 const TOKEN_STORAGE_KEY = "psn_auth_tokens";
@@ -27,7 +28,28 @@ export class PSNAuthError extends Error {
   }
 }
 
-function toAuthTokens(tokens: AuthTokensResponse): AuthTokens {
+function refreshExpiry(
+  tokens: AuthTokensResponse,
+  now: number,
+  previous?: AuthTokens,
+) {
+  const prior =
+    previous?.refreshToken === tokens.refreshToken
+      ? previous.refreshExpiresAt
+      : undefined;
+  const ttl = tokens.refreshTokenExpiresIn;
+  if (ttl == null) return prior;
+  if (!Number.isFinite(ttl) || ttl <= 0) return undefined;
+  const deadline = now + ttl * 1000;
+  // A rounded countdown must not move the same deadline across midnight.
+  if (prior && Math.abs(prior - deadline) < 60_000) return prior;
+  return deadline;
+}
+
+function toAuthTokens(
+  tokens: AuthTokensResponse,
+  previous?: AuthTokens,
+): AuthTokens {
   // psn-api maps JSON error bodies to an object with missing token fields.
   if (
     typeof tokens.accessToken !== "string" ||
@@ -39,11 +61,18 @@ function toAuthTokens(tokens: AuthTokensResponse): AuthTokens {
   ) {
     throw new PSNAuthError("token-response");
   }
+  const now = Date.now();
   return {
     accessToken: tokens.accessToken,
     refreshToken: tokens.refreshToken,
-    expiresAt: Date.now() + tokens.expiresIn * 1000,
+    expiresAt: now + tokens.expiresIn * 1000,
+    refreshExpiresAt: refreshExpiry(tokens, now, previous),
   };
+}
+
+export async function getRefreshExpiry(kv: KVNamespace) {
+  const tokens = await kv.get<AuthTokens>(TOKEN_STORAGE_KEY, "json");
+  return tokens?.refreshExpiresAt;
 }
 
 async function fromNpsso(npsso: string): Promise<AuthTokens> {
@@ -86,6 +115,7 @@ export async function getValidAccessToken(
     try {
       tokens = toAuthTokens(
         await exchangeRefreshTokenForAuthTokens(stored.refreshToken),
+        stored,
       );
     } catch {
       console.warn("PSN token refresh failed, trying NPSSO");

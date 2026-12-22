@@ -4,6 +4,7 @@ import { cors } from "hono/cors";
 import { PSNPresenceGet } from "./endpoints/presence";
 import { PSNProfileGet, PSNProfileRefresh } from "./endpoints/psn-profile";
 import { TrophyDetailsGet } from "./endpoints/trophy-details";
+import { remindBeforeExpiry } from "./services/email";
 import { refreshPSNProfile } from "./services/profile";
 
 const app = new Hono<{ Bindings: Env }>();
@@ -83,12 +84,14 @@ openapi.get("/api/trophy-details/:npCommunicationId", TrophyDetailsGet);
 
 export default {
   fetch: app.fetch,
-  async scheduled(
-    _event: ScheduledEvent,
-    env: Env,
-    ctx: ExecutionContext,
-  ): Promise<void> {
-    ctx.waitUntil(refreshPSNProfile(env));
+  async scheduled(_event: ScheduledEvent, env: Env): Promise<void> {
+    try {
+      await refreshPSNProfile(env);
+    } finally {
+      await remindBeforeExpiry(env).catch(() =>
+        console.error("PSN expiry reminder failed"),
+      );
+    }
   },
 };
 

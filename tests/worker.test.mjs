@@ -132,21 +132,23 @@ test("blog reads remain public and refresh=true cannot bypass the cache", async 
 
 const ttl = 43200 * 1000;
 
+function profileResponse() {
+  return Response.json({
+    profile: {
+      onlineId: "new",
+      avatarUrls: [{ avatarUrl: "https://example.org/a.png" }],
+    },
+    earnedTrophies: { bronze: 1, silver: 0, gold: 0, platinum: 0 },
+    trophyTitles: [],
+  });
+}
+
 function mockPSN({ upstream, entries }) {
   entries.set("psn_auth_tokens", {
     accessToken: "mock",
     expiresAt: Date.now() + 3600000,
   });
-  upstream.mock.mockImplementation(async () =>
-    Response.json({
-      profile: {
-        onlineId: "new",
-        avatarUrls: [{ avatarUrl: "https://example.org/a.png" }],
-      },
-      earnedTrophies: { bronze: 1, silver: 0, gold: 0, platinum: 0 },
-      trophyTitles: [],
-    }),
-  );
+  upstream.mock.mockImplementation(async () => profileResponse());
 }
 
 test("the TTL is inclusive, expired profiles refresh and Cron updates the same cache", async (t) => {
@@ -166,13 +168,7 @@ test("the TTL is inclusive, expired profiles refresh and Cron updates the same c
   assert.equal(entries.get("psn:profile:data").timestamp, Date.now());
   entries.clear();
   mockPSN(f);
-  let cron;
-  await worker.scheduled({}, env, {
-    waitUntil(task) {
-      cron = task;
-    },
-  });
-  await cron;
+  await worker.scheduled({}, env);
   const calls = upstream.mock.callCount();
   assert.ok(calls > 0);
   assert.equal((await read()).onlineId, "new");
@@ -728,11 +724,11 @@ function alertFixture(t) {
   f.env.ALERT_EMAIL = "test@example.org";
   const emails = [];
   const logs = t.mock.method(console, "error", () => {});
-  function respond(fn) {
+  function respond(fn, send = () => Response.json({ id: "test" })) {
     f.upstream.mock.mockImplementation(async (url, init) => {
       if (new URL(url).hostname === "api.resend.com") {
         emails.push(init);
-        return Response.json({ id: "test" });
+        return send();
       }
       return fn(url);
     });
@@ -804,4 +800,152 @@ test("a valid token refresh persists the rotated credentials and only publishes 
   assert.doesNotMatch(await res.text(), /rotated|fresh/);
   assert.equal(f.entries.get("psn_auth_tokens").refreshToken, "rotated");
   assert.equal(f.emails.length, 0);
+});
+
+const day = 86_400_000;
+
+test("Cron reminds once at seven days, even after refresh or a retry beyond 24 hours", async (t) => {
+  const f = alertFixture(t);
+  const expiry = Date.parse("2027-02-20T00:00:00+08:00");
+  let now = expiry - 7 * day - 1;
+  t.mock.method(Date, "now", () => now);
+  f.env.NPSSO_REMINDER_EMAIL = "daily@example.org";
+  f.env.PSN_NPSSO = "private-npsso";
+  f.entries.set("psn_auth_tokens", {
+    accessToken: "private-access",
+    refreshToken: "private-refresh",
+    expiresAt: expiry,
+    refreshExpiresAt: expiry,
+  });
+  f.respond(profileResponse);
+  await worker.scheduled({}, f.env);
+  now++;
+  await f.refresh(owner, origin);
+  assert.equal(f.emails.length, 0);
+  await worker.scheduled({}, f.env);
+  assert.equal(f.emails.length, 1);
+  const [message] = f.emails;
+  assert.equal(JSON.parse(message.body).to, "daily@example.org");
+  assert.match(message.body, /2027-02-20/);
+  assert.match(message.body, /wrangler secret put PSN_NPSSO/);
+  assert.doesNotMatch(message.body, /private-/);
+  assert.equal(
+    new Headers(message.headers).get("Idempotency-Key"),
+    "psn-refresh-expiry-2027-02-20",
+  );
+
+  now += 2 * day;
+  const tokens = f.entries.get("psn_auth_tokens");
+  tokens.expiresAt = now;
+  f.respond((url) =>
+    new URL(url).pathname.endsWith("/token")
+      ? Response.json({
+          access_token: "next",
+          refresh_token: tokens.refreshToken,
+          expires_in: 3600,
+          refresh_token_expires_in: (expiry - now) / 1000 - 1,
+        })
+      : profileResponse(),
+  );
+  await worker.scheduled({}, f.env);
+  assert.equal(f.entries.get("psn_auth_tokens").refreshExpiresAt, expiry);
+  assert.equal(f.emails.length, 1);
+});
+
+test("new authorizations and rotated tokens get their own deadline and reminder", async (t) => {
+  const f = alertFixture(t);
+  let now = Date.parse("2026-12-22T12:00:00+08:00");
+  t.mock.method(Date, "now", () => now);
+  let token = "first";
+  f.respond((url) => {
+    const { pathname } = new URL(url);
+    if (pathname.endsWith("/authorize"))
+      return new Response(null, {
+        status: 302,
+        headers: { Location: "https://example.org/redirect/?code=test" },
+      });
+    if (!pathname.endsWith("/token")) return profileResponse();
+    return Response.json({
+      access_token: "test",
+      refresh_token: token,
+      expires_in: 3600,
+      refresh_token_expires_in: 7 * 86400,
+    });
+  });
+  await worker.scheduled({}, f.env);
+  assert.equal(
+    f.entries.get("psn_auth_tokens").refreshExpiresAt,
+    now + 7 * day,
+  );
+  assert.equal(f.emails.length, 1);
+  now += 60 * day;
+  token = "second";
+  await worker.scheduled({}, f.env);
+  assert.equal(
+    f.entries.get("psn_auth_tokens").refreshExpiresAt,
+    now + 7 * day,
+  );
+  assert.equal(f.emails.length, 2);
+});
+
+test("legacy, invalid, expired and unconfigured reminders are skipped", async (t) => {
+  const f = alertFixture(t);
+  mockPSN(f);
+  f.respond(profileResponse);
+  const tokens = f.entries.get("psn_auth_tokens");
+  for (const expiry of [
+    undefined,
+    NaN,
+    Date.now(),
+    Date.now() - 1,
+    "invalid",
+  ]) {
+    tokens.refreshExpiresAt = expiry;
+    await worker.scheduled({}, f.env);
+  }
+  tokens.refreshExpiresAt = Date.now() + day;
+  delete f.env.ALERT_EMAIL;
+  await worker.scheduled({}, f.env);
+  f.env.ALERT_EMAIL = "test@example.org";
+  delete f.env.RESEND_API_KEY;
+  await worker.scheduled({}, f.env);
+  assert.equal(f.emails.length, 0);
+});
+
+test("mail failure leaves the profile intact and retries the same reminder next Cron", async (t) => {
+  const f = alertFixture(t);
+  mockPSN(f);
+  f.entries.get("psn_auth_tokens").refreshExpiresAt = Date.now() + 3 * day;
+  f.respond(profileResponse, () =>
+    Response.json({ message: "private-error" }, { status: 500 }),
+  );
+  await worker.scheduled({}, f.env);
+  assert.ok(f.entries.has("psn:profile:data"));
+  assert.equal(f.emails.length, 1);
+  assert.doesNotMatch(
+    JSON.stringify(f.logs.mock.calls.map((c) => c.arguments)),
+    /private-error/,
+  );
+  f.respond(profileResponse);
+  await worker.scheduled({}, f.env);
+  await worker.scheduled({}, f.env);
+  assert.equal(f.emails.length, 2);
+  const keys = f.emails.map((m) =>
+    new Headers(m.headers).get("Idempotency-Key"),
+  );
+  assert.ok(keys[0]);
+  assert.equal(keys[0], keys[1]);
+  assert.equal(f.emails[0].body, f.emails[1].body);
+});
+
+test("an unrelated profile failure does not suppress the reminder or mask the original error", async (t) => {
+  const f = alertFixture(t);
+  mockPSN(f);
+  f.entries.get("psn_auth_tokens").refreshExpiresAt = Date.now() + day;
+  f.respond(() => {
+    throw new Error("offline");
+  });
+  await assert.rejects(worker.scheduled({}, f.env), /PSN profile/);
+  assert.equal(f.emails.length, 1);
+  assert.match(JSON.parse(f.emails[0].body).subject, /NPSSO/);
 });

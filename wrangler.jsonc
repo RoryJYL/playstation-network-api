@@ -6,6 +6,7 @@
  * - PSN_NPSSO: PlayStation Network NPSSO token
  * - RESEND_API_KEY: Resend API key for sending emails
  * - ALERT_EMAIL: Email address to receive alerts
+ * - NPSSO_REMINDER_EMAIL: Optional address for expiry reminders only
  */
 {
   "$schema": "node_modules/wrangler/config-schema.json",

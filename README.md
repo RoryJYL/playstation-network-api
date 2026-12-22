@@ -229,4 +229,8 @@ Cron and the Access-protected manual refresh update new or changed trophy sets. 
 
 ### Authorization alerts
 
+Every six hours, Cron checks the refresh token's expiry reported by PSN. At the first check with seven days or less remaining, it emails instructions in Chinese for updating `PSN_NPSSO`. The deadline uses Hong Kong time. PSN does not provide an NPSSO expiry date. Existing KV entries learn the refresh deadline on the next successful token exchange.
+
+Reminders use `RESEND_API_KEY` and go to `NPSSO_REMINDER_EMAIL` if configured, otherwise `ALERT_EMAIL`. After Resend accepts a reminder, KV records the expiry date for eight days. Retries use the same Resend idempotency key. Failed deliveries are retried on the next scheduled check while the token remains valid. Manual refreshes and public requests never trigger reminders.
+
 With `RESEND_API_KEY` and `ALERT_EMAIL` configured, a profile refresh that cannot obtain an authorization redirect from PSN sends an alert. The SDK cannot confirm why the redirect was absent. Check service status before replacing `PSN_NPSSO`. Messages share a Resend idempotency key per six-hour UTC window. Transport exceptions, profile failures and KV failures do not trigger a credential alert.
